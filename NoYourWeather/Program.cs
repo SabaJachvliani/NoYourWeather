@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.RateLimiting;
 using System.Net;
 using System.Text.Json.Serialization;
 
@@ -5,6 +7,25 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddOpenApi();
 builder.Services.AddHttpClient();
+builder.Services.AddProblemDetails();
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, cancellationToken) =>
+    {
+        context.HttpContext.Response.ContentType = "text/plain";
+        await context.HttpContext.Response.WriteAsync("Too many attempts", cancellationToken);
+    };
+
+    options.AddFixedWindowLimiter("weather", limiterOptions =>
+    {
+        limiterOptions.PermitLimit = 5;
+        limiterOptions.Window = TimeSpan.FromMinutes(1);
+        limiterOptions.QueueLimit = 0;
+        limiterOptions.AutoReplenishment = true;
+    });
+});
 
 var app = builder.Build();
 
@@ -18,12 +39,36 @@ if (app.Environment.IsDevelopment())
     });
 }
 
-app.UseHttpsRedirection();
-
-app.MapGet("/weather", async (string city, IHttpClientFactory httpClientFactory, CancellationToken cancellationToken) =>
+app.UseExceptionHandler(errorApp =>
 {
+    errorApp.Run(async context =>
+    {
+        var exception = context.Features.Get<IExceptionHandlerFeature>()?.Error;
+
+        var result = Results.Problem(
+            title: "Server error",
+            detail: app.Environment.IsDevelopment() ? exception?.Message : null,
+            statusCode: StatusCodes.Status500InternalServerError);
+
+        await result.ExecuteAsync(context);
+    });
+});
+
+app.UseHttpsRedirection();
+app.UseRateLimiter();
+
+app.MapGet("/weather", async (
+    string city,
+    IHttpClientFactory httpClientFactory,
+    CancellationToken cancellationToken) =>
+{
+    city = city?.Trim() ?? string.Empty;
+
     if (string.IsNullOrWhiteSpace(city))
-        return Results.BadRequest("City is required.");
+        return Results.BadRequest(new { message = "City is required." });
+
+    if (city.Length > 100)
+        return Results.BadRequest(new { message = "City is too long." });
 
     var httpClient = httpClientFactory.CreateClient();
 
@@ -34,7 +79,7 @@ app.MapGet("/weather", async (string city, IHttpClientFactory httpClientFactory,
         await httpClient.GetFromJsonAsync<GeocodingResponse>(geocodingUrl, cancellationToken);
 
     if (geocoding?.Results is null || geocoding.Results.Count == 0)
-        return Results.NotFound("City not found.");
+        return Results.NotFound(new { message = "City not found." });
 
     var place = geocoding.Results[0];
 
@@ -45,7 +90,7 @@ app.MapGet("/weather", async (string city, IHttpClientFactory httpClientFactory,
         await httpClient.GetFromJsonAsync<ForecastResponse>(forecastUrl, cancellationToken);
 
     if (forecast?.Current is null)
-        return Results.NotFound("Weather not found.");
+        return Results.NotFound(new { message = "Weather not found." });
 
     return Results.Ok(new WeatherResultDto
     {
@@ -61,6 +106,7 @@ app.MapGet("/weather", async (string city, IHttpClientFactory httpClientFactory,
         Description = GetWeatherDescription(forecast.Current.WeatherCode)
     });
 })
+.RequireRateLimiting("weather")
 .WithName("GetWeatherByCity");
 
 app.Run();
