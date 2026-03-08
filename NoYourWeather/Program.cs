@@ -1,9 +1,13 @@
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.RateLimiting;
+using NLog.Web;
 using System.Net;
 using System.Text.Json.Serialization;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Logging.ClearProviders();
+builder.Host.UseNLog();
 
 builder.Services.AddOpenApi();
 builder.Services.AddHttpClient();
@@ -44,6 +48,12 @@ app.UseExceptionHandler(errorApp =>
     errorApp.Run(async context =>
     {
         var exception = context.Features.Get<IExceptionHandlerFeature>()?.Error;
+        var logger = context.RequestServices.GetRequiredService<ILogger<Program>>();
+
+        if (exception is not null)
+        {
+            logger.LogError(exception, "Unhandled exception");
+        }
 
         var result = Results.Problem(
             title: "Server error",
@@ -60,6 +70,7 @@ app.UseRateLimiter();
 app.MapGet("/weather", async (
     string city,
     IHttpClientFactory httpClientFactory,
+    ILogger<Program> logger,
     CancellationToken cancellationToken) =>
 {
     city = city?.Trim() ?? string.Empty;
@@ -70,6 +81,8 @@ app.MapGet("/weather", async (
     if (city.Length > 100)
         return Results.BadRequest(new { message = "City is too long." });
 
+    logger.LogInformation("Weather request started for city {City}", city);
+
     var httpClient = httpClientFactory.CreateClient();
 
     string geocodingUrl =
@@ -79,7 +92,10 @@ app.MapGet("/weather", async (
         await httpClient.GetFromJsonAsync<GeocodingResponse>(geocodingUrl, cancellationToken);
 
     if (geocoding?.Results is null || geocoding.Results.Count == 0)
+    {
+        logger.LogError("City not found: {City}", city);
         return Results.NotFound(new { message = "City not found." });
+    }
 
     var place = geocoding.Results[0];
 
@@ -90,7 +106,12 @@ app.MapGet("/weather", async (
         await httpClient.GetFromJsonAsync<ForecastResponse>(forecastUrl, cancellationToken);
 
     if (forecast?.Current is null)
+    {
+        logger.LogWarning("Weather not found for city {City}", city);
         return Results.NotFound(new { message = "Weather not found." });
+    }
+
+    logger.LogInformation("Weather request finished for city {City}", city);
 
     return Results.Ok(new WeatherResultDto
     {
